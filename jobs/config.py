@@ -49,7 +49,9 @@ DATABASE_CONFIG = {
     # PostgreSQL Application Database
     'appPostgresHost': '{{ app_postgres_host }}',
     'appPostgresSchema': 'sunbird',
-    'appOrgHierarchyTable': 'org_hierarchy_v4',
+    'appOrgHierarchyV4Table': 'org_hierarchy_v4',
+    'appOrgHierarchyTable': 'org_hierarchy',
+    'appOrgHierarchyLevelTable': 'org_hierarchy_level',
     'appPostgresUsername': 'sunbird',
     'appPostgresCredential': 'sunbird',
     'postgresCompetencyTable': 'data_node',

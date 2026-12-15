@@ -65,7 +65,7 @@ source system again.
 | 10 | Cassandra | `cassandraUserRolesTable` | → `role` cache |
 | 11 | Elasticsearch | `compositesearch` — 7 primary categories (Course, Program, Blended Program, …) | → `esContent` cache |
 | 12 | Cassandra | `cassandraOrgTable` | → `org` cache, and joined into `orgHierarchy` |
-| 13 | Postgres(app) | `appOrgHierarchyTable` (`org_hierarchy_v4`) | → `orgCompleteHierarchy` cache (raw) + joined into `orgHierarchy` |
+| 13 | Postgres(app) | `appOrgHierarchyTable` (`org_hierarchy`) | → `orgCompleteHierarchy` cache (raw) + joined into `orgHierarchy` |
 | 14 | Postgres(app) | `dwLearnerStatsTable` (`learner_stats`) | → `weeklyClaps` cache |
 | 15 | Postgres(app) | `cios_content_entity` | → `externalContent` cache |
 | 16 | Cassandra | `sunbird_courses.user_external_enrolments` | → `externalCourseEnrolments` cache |

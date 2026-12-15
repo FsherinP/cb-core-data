@@ -53,7 +53,9 @@ DEFAULT_CONFIG = {
     'appPostgresUsername': 'sunbird',
     'appPostgresCredential': 'sunbird',
     'appPostgresSchema': 'sunbird',
-    'appOrgHierarchyTable': 'org_hierarchy_v4',
+    'appOrgHierarchyV4Table': 'org_hierarchy_v4',
+    'appOrgHierarchyTable': 'org_hierarchy',
+    'appOrgHierarchyLevelTable': 'org_hierarchy_level',
     'postgresCompetencyTable': 'data_node',
     'postgresCompetencyHierarchyTable': 'node_mapping',
 

@@ -12,7 +12,7 @@ import requests
 from pyspark.sql.functions import (
     col, from_json, explode, explode_outer, concat, substring, lit, when, size,
     expr, date_format, to_utc_timestamp, current_timestamp, coalesce,
-    to_timestamp, isnan, isnull, format_string, array_join, first, count, sum, row_number
+    to_timestamp, isnan, isnull, format_string, array_join, first, count, sum, row_number, concat_ws
 )
 from pyspark.sql.functions import unix_timestamp, abs
 from pyspark.sql.types import StructType, StructField, StringType, IntegerType, BooleanType, FloatType, ArrayType, Row, \
@@ -454,14 +454,79 @@ class DataExhaustModel:
             self.write_parquet(org_df, f"{output_base_path}/org")
 
             appPostgresUrl = f"jdbc:postgresql://{self.config.appPostgresHost}/{self.config.appPostgresSchema}"
-            org_postgres_df = self.read_postgres_table(
+            MAX_DEPTH = 50  # same depth cap as the OrgHierarchy service
+            org_hierarchy_raw_df = self.read_postgres_table(
                 appPostgresUrl,
-                self.config.appOrgHierarchyTable,
+                self.config.appOrgHierarchyTable1,
                 self.config.appPostgresUsername,
                 self.config.appPostgresCredential
             )
+            org_df = self.read_cassandra_table(
+                self.config.cassandraUserKeyspace,
+                self.config.cassandraOrgTable
+            )
 
-            # Transform organization data
+            org_hierarchy_level_raw_df = self.read_postgres_table(
+                appPostgresUrl,
+                self.config.appOrgHierarchyLevelTable1,
+                self.config.appPostgresUsername,
+                self.config.appPostgresCredential
+            )
+            nodes = org_hierarchy_raw_df.select(
+                col("id").cast("string").alias("id"),
+                col("name").cast("string").alias("name"),
+                col("parent_id").cast("string").alias("parent_id"),
+                col("idle"),
+            ).cache()
+            level_df = nodes.filter(col("parent_id").isNull() & ~col("idle")).select(
+                col("id").alias("sborgid"),
+                col("name").alias("pg_org_name"),
+                col("parent_id"),
+                lit(0).cast("int").alias("depth"),
+                col("id").alias("ministry_id"),
+                col("name").alias("ministry_name"),
+                lit(None).cast("string").alias("department_id"),
+                lit(None).cast("string").alias("department_name"),
+                col("id").alias("own_path"),
+            ).localCheckpoint()
+            levels = [level_df]
+            for depth in range(1, MAX_DEPTH + 1):
+                c = nodes.alias("c")
+                p = level_df.alias("p")
+                level_df = c.join(p, col("c.parent_id") == col("p.sborgid"), "inner").select(
+                    col("c.id").alias("sborgid"),
+                    col("c.name").alias("pg_org_name"),
+                    col("c.parent_id").alias("parent_id"),
+                    lit(depth).cast("int").alias("depth"),
+                    col("p.ministry_id").alias("ministry_id"),
+                    col("p.ministry_name").alias("ministry_name"),
+                    (col("c.id") if depth == 1 else col("p.department_id")).alias("department_id"),
+                    (col("c.name") if depth == 1 else col("p.department_name")).alias("department_name"),
+                    concat_ws("_", col("p.own_path"), col("c.id")).alias("own_path"),
+                ).localCheckpoint()  # materialise this level so the plan does not grow each loop
+
+                level_count = level_df.count()
+                self.logger.info(f"[B: spark-iterative] depth {depth}: {level_count} orgs")
+                if level_count == 0:
+                    break
+                levels.append(level_df)
+
+            org_postgres_df = levels[0]
+            for lvl in levels[1:]:
+                org_postgres_df = org_postgres_df.unionByName(lvl)
+            is_below_l0 = col("depth") >= 1
+            is_below_dept = col("depth") >= 2
+            org_postgres_df = org_postgres_df.select(
+                "sborgid", "pg_org_name", "parent_id", "depth",
+                when(is_below_l0, col("ministry_id")).alias("ministry_id"),
+                when(is_below_l0, col("ministry_name")).alias("ministry_name"),
+                when(is_below_dept, col("department_id")).alias("department_id"),
+                when(is_below_dept, col("department_name")).alias("department_name"),
+                "own_path",
+            ).cache()
+
+            self.write_parquet(org_postgres_df, f"{output_base_path}/orgCompleteHierarchy")
+
             org_cassandra_df = org_df.withColumn(
                 "createddate", to_timestamp(col("createddate"), "yyyy-MM-dd HH:mm:ss:SSSZ")
             ).select(
@@ -472,44 +537,34 @@ class DataExhaustModel:
                 col("createddate").alias("orgCreatedDate")
             )
 
-            # Join with hierarchy data
-            org_df_with_org_type = org_cassandra_df.join(org_postgres_df, ["sborgid"], "left")
+            # Current names from the master; org_hierarchy.name is a copy that can lag.
+            ministry_names = org_cassandra_df.select(
+                col("sborgid").alias("m_id"), col("cassOrgName").alias("ministry_cass_name")
+            )
+            department_names = org_cassandra_df.select(
+                col("sborgid").alias("d_id"), col("cassOrgName").alias("department_cass_name")
+            )
 
-            org_df_with_sborgid = org_df_with_org_type.join(
-                org_postgres_df.select(
-                    col("sborgid").alias("ministry_id_sborgid"),
-                    col("mapid").alias("l1mapid_lookup")
-                ),
-                col("l1mapid") == col("l1mapid_lookup"),
-                "left"
-            ).join(
-                org_postgres_df.select(
-                    col("sborgid").alias("department_id_sborgid"),
-                    col("mapid").alias("l2mapid_lookup")
-                ),
-                col("l2mapid") == col("l2mapid_lookup"),
-                "left"
-            ).drop("l1mapid_lookup", "l2mapid_lookup")
+            joined = (
+                org_cassandra_df
+                .join(org_postgres_df, ["sborgid"], "left")
+                .join(ministry_names, col("ministry_id") == col("m_id"), "left")
+                .join(department_names, col("department_id") == col("d_id"), "left")
+            )
 
-            # Final organization hierarchy
-            org_hierarchy_df = org_df_with_sborgid.select(
+            org_hierarchy_df = joined.select(
                 col("sborgid").alias("mdo_id"),
                 col("cassOrgName").alias("mdo_name"),
-                col("l1orgname").alias("ministry"),
-                col("ministry_id_sborgid").alias("ministry_id"),
-                col("l2orgname").alias("department"),
-                col("department_id_sborgid").alias("department_id"),
+                coalesce(col("ministry_cass_name"), col("ministry_name")).alias("ministry"),
+                col("ministry_id"),
+                coalesce(col("department_cass_name"), col("department_name")).alias("department"),
+                col("department_id"),
                 col("isCCA").alias("is_cca"),
                 col("orgCreatedDate").alias("mdo_created_on")
             ).withColumn(
                 "data_last_generated_on", current_timestamp()
-            ).distinct().dropDuplicates(["mdo_id"]).repartition(16)
-
+            ).dropDuplicates(["mdo_id"]).repartition(16)
             self.write_parquet(org_hierarchy_df, f"{output_base_path}/orgHierarchy")
-            self.write_parquet(org_postgres_df, f"{output_base_path}/orgCompleteHierarchy")
-
-            org_df.unpersist()
-            org_postgres_df.unpersist()
 
             # process claps data
             self.logger.info("Processing weeklyclaps data...")
