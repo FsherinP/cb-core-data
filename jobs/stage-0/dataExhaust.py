@@ -12,7 +12,8 @@ import requests
 from pyspark.sql.functions import (
     col, from_json, explode, explode_outer, concat, substring, lit, when, size,
     expr, date_format, to_utc_timestamp, current_timestamp, coalesce,
-    to_timestamp, isnan, isnull, format_string, array_join, first, count, sum, row_number, concat_ws
+    to_timestamp, isnan, isnull, format_string, array_join, first, count, sum, row_number, concat_ws, posexplode, split,
+    broadcast
 )
 from pyspark.sql.functions import unix_timestamp, abs
 from pyspark.sql.types import StructType, StructField, StringType, IntegerType, BooleanType, FloatType, ArrayType, Row, \
@@ -133,6 +134,8 @@ class DataExhaustModel:
             raise e
 
     def process_data(self, output_base_path: str = None):
+
+        WAREHOUSE_PATH = "/home/analytics/pyspark/warehouse"
         """
         Main processing method - optimized for performance
         """
@@ -454,24 +457,16 @@ class DataExhaustModel:
             self.write_parquet(org_df, f"{output_base_path}/org")
 
             appPostgresUrl = f"jdbc:postgresql://{self.config.appPostgresHost}/{self.config.appPostgresSchema}"
-            MAX_DEPTH = 50  # same depth cap as the OrgHierarchy service
+            MAX_DEPTH = 10
+            CASS_TS_FMT = "yyyy-MM-dd HH:mm:ss:SSSZ"
+
             org_hierarchy_raw_df = self.read_postgres_table(
                 appPostgresUrl,
-                self.config.appOrgHierarchyTable1,
+                self.config.appOrgHierarchyTable,
                 self.config.appPostgresUsername,
                 self.config.appPostgresCredential
-            )
-            org_df = self.read_cassandra_table(
-                self.config.cassandraUserKeyspace,
-                self.config.cassandraOrgTable
             )
 
-            org_hierarchy_level_raw_df = self.read_postgres_table(
-                appPostgresUrl,
-                self.config.appOrgHierarchyLevelTable1,
-                self.config.appPostgresUsername,
-                self.config.appPostgresCredential
-            )
             nodes = org_hierarchy_raw_df.select(
                 col("id").cast("string").alias("id"),
                 col("name").cast("string").alias("name"),
@@ -527,44 +522,72 @@ class DataExhaustModel:
 
             self.write_parquet(org_postgres_df, f"{output_base_path}/orgCompleteHierarchy")
 
-            org_cassandra_df = org_df.withColumn(
-                "createddate", to_timestamp(col("createddate"), "yyyy-MM-dd HH:mm:ss:SSSZ")
-            ).select(
+            org_cassandra_df = org_df.select(
                 col("id").alias("sborgid"),
                 col("organisationtype").alias("orgType"),
                 col("orgname").alias("cassOrgName"),
                 col("iscca").alias("isCCA"),
-                col("createddate").alias("orgCreatedDate")
-            )
+                to_timestamp(col("createddate"), CASS_TS_FMT).alias("orgCreatedDate"),
+                to_timestamp(col("updateddate"), CASS_TS_FMT).alias("orgUpdatedDate"),
+            ).cache()
 
-            # Current names from the master; org_hierarchy.name is a copy that can lag.
-            ministry_names = org_cassandra_df.select(
-                col("sborgid").alias("m_id"), col("cassOrgName").alias("ministry_cass_name")
-            )
-            department_names = org_cassandra_df.select(
-                col("sborgid").alias("d_id"), col("cassOrgName").alias("department_cass_name")
-            )
+            level_names = (
+                nodes.select(col("id").alias("lvl_id"), col("name").alias("lvl_pg_name"))
+                .join(org_cassandra_df.select(col("sborgid").alias("lvl_id"),
+                                              col("cassOrgName").alias("lvl_cass_name")), "lvl_id", "left")
+                .select("lvl_id", coalesce("lvl_cass_name", "lvl_pg_name").alias("lvl_name"))
+            ).cache()
 
-            joined = (
+            m_names = broadcast(level_names.select(col("lvl_id").alias("ministry_id"), col("lvl_name").alias("ministry")))
+            d_names = broadcast(level_names.select(col("lvl_id").alias("department_id"), col("lvl_name").alias("department")))
+
+            org_hierarchy_df = (
                 org_cassandra_df
-                .join(org_postgres_df, ["sborgid"], "left")
-                .join(ministry_names, col("ministry_id") == col("m_id"), "left")
-                .join(department_names, col("department_id") == col("d_id"), "left")
+                .join(org_postgres_df.select("sborgid", "ministry_id", "department_id"), "sborgid", "left")
+                .join(m_names, "ministry_id", "left")
+                .join(d_names, "department_id", "left")
+                .select(
+                    col("sborgid").alias("mdo_id"), col("cassOrgName").alias("mdo_name"),
+                    "ministry", "ministry_id", "department", "department_id",
+                    col("isCCA").alias("is_cca"), col("orgCreatedDate").alias("mdo_created_on"),
+                )
+                .withColumn("data_last_generated_on", current_timestamp())
+                .dropDuplicates(["mdo_id"]).coalesce(1)
             )
-
-            org_hierarchy_df = joined.select(
-                col("sborgid").alias("mdo_id"),
-                col("cassOrgName").alias("mdo_name"),
-                coalesce(col("ministry_cass_name"), col("ministry_name")).alias("ministry"),
-                col("ministry_id"),
-                coalesce(col("department_cass_name"), col("department_name")).alias("department"),
-                col("department_id"),
-                col("isCCA").alias("is_cca"),
-                col("orgCreatedDate").alias("mdo_created_on")
-            ).withColumn(
-                "data_last_generated_on", current_timestamp()
-            ).dropDuplicates(["mdo_id"]).repartition(16)
             self.write_parquet(org_hierarchy_df, f"{output_base_path}/orgHierarchy")
+
+            # ---- orgHierarchyLevels ----
+            parent_ids = nodes.where(col("parent_id").isNotNull()).select(col("parent_id").alias("sborgid")).distinct()
+            leaves = org_postgres_df.join(parent_ids, "sborgid", "left_anti")
+
+            wide = (
+                leaves.select("sborgid", posexplode(split(col("own_path"), "_")).alias("pos", "lvl_id"))
+                .filter(col("pos") <= MAX_DEPTH)
+                .join(broadcast(level_names), "lvl_id", "left")
+                .groupBy("sborgid")
+                .pivot("pos", list(range(MAX_DEPTH + 1)))
+                .agg(first("lvl_id").alias("id"), first("lvl_name").alias("name"))
+                .withColumnRenamed("0_id", "center_state_id")
+                .withColumnRenamed("0_name", "center_state_name")
+            )
+            for i in range(1, MAX_DEPTH + 1):
+                wide = wide.withColumnRenamed(f"{i}_id", f"l{i}_id").withColumnRenamed(f"{i}_name", f"l{i}_name")
+
+            ministry_dates = broadcast(org_cassandra_df.select(
+                col("sborgid").alias("center_state_id"),
+                col("orgCreatedDate").alias("created_date"),
+                col("orgUpdatedDate").alias("updated_date"),
+            ))
+            level_cols = [c for i in range(1, MAX_DEPTH + 1) for c in (f"l{i}_id", f"l{i}_name")]
+            org_hierarchy_levels_df = (
+                wide.join(ministry_dates, "center_state_id", "left")
+                .select("created_date", "updated_date", *level_cols, "center_state_id", "center_state_name")
+                .coalesce(1)
+            )
+            self.write_parquet(org_hierarchy_levels_df, f"{WAREHOUSE_PATH}/org_hierarchy_new")
+
+            for df in (nodes, org_postgres_df, org_cassandra_df, level_names):
+                df.unpersist()
 
             # process claps data
             self.logger.info("Processing weeklyclaps data...")
@@ -875,7 +898,7 @@ class DataExhaustModel:
             # Processing Karma Coin
             self.logger.info("Processing karma coin data...")
             karma_coin_df = self.read_cassandra_table("sunbird", "user_karma_coin_transactions")
-            self.write_parquet(karma_coin_df, "/home/analytics/pyspark/warehouse/karma_coin_transaction")
+            self.write_parquet(karma_coin_df, f"{WAREHOUSE_PATH}/karma_coin_transaction")
             self.logger.info("karma coin data processing completed")
             
             self.logger.info("Data processing completed successfully!")
